@@ -103,7 +103,7 @@ test("its schema requires a prompt and accepts the documented options", async ()
   const schema = answerTo(messages, 2).result.tools[0].inputSchema;
 
   assert.deepEqual(schema.required, ["prompt"]);
-  assert.deepEqual(Object.keys(schema.properties).sort(), ["cwd", "include_reasoning", "prompt", "timeout_sec"]);
+  assert.deepEqual(Object.keys(schema.properties).sort(), ["cwd", "include_reasoning", "prompt", "read_only", "timeout_sec"]);
 });
 
 test("a tools/call returns the answer with the footer appended", async () => {

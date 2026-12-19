@@ -18,8 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The floor from package.json engines, and current.
-        node-version: ['20.11', '22.x']
+        # The floor from package.json engines, and current LTS lines.
+        node-version: ['20.11', '22.x', '24.x']
 
     steps:
       - uses: actions/checkout@v4

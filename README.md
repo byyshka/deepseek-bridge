@@ -75,10 +75,7 @@ finished.
 
 Worth being blunt about, because the framing "it reads files for you" undersells it.
 
-**DSH is a full agent, not a reader.** It has its own tools — it can write files and run commands,
-and what it is allowed to do is governed by DSH's own permission settings, not by this bridge. This
-bridge chooses *which directory* it starts in and passes your instruction; everything after that is
-between you and DSH. Read DSH's own safety documentation before pointing it anywhere that matters.
+**DSH is a full agent, not just a file reader.** On DSH ≥ 0.3.0 this bridge defaults to `read_only: true` (`--permission-mode read-only --approval-policy never`), activating DSH's read-only sandbox so file writes and edits are blocked unless the caller explicitly passes `read_only: false`. On older DSH (< 0.3.0) that flag does not exist, and what the agent is allowed to do is governed solely by DSH's own profile settings. Read DSH's own safety documentation before pointing it anywhere that matters.
 
 **The child process inherits this server's environment.** No variable filtering happens here, so
 whatever your MCP client put in the server's environment — including credentials meant for other
@@ -142,6 +139,7 @@ What does work is declaring the servers in the headless profile's own patch laye
         serverName: example_http
         transport: streamable-http
         url: http://localhost:8008/mcp
+        toolLoading: on-demand
 
     - id: mcp-example-stdio
       name: '@deepseek-ai/dsh-mcp-client'
@@ -203,20 +201,23 @@ Restart the client afterwards — MCP servers are started at session start.
 ## The tool
 
 ```text
-deepseek_ask(prompt, cwd?, timeout_sec?, include_reasoning?)
+deepseek_ask(prompt, cwd?, read_only?, timeout_sec?, include_reasoning?)
 ```
 
 - **prompt** — the whole task, self-contained. DSH does not see your conversation. Name files by
-  path rather than pasting them. Hard limit **28 000 characters**: the headless profile takes the
-  task as a positional argument and offers no `--prompt-file`, and Windows caps a command line at
-  32 767.
+  path rather than pasting them. On DSH ≥ 0.3.0 the prompt is piped over `stdin` (`-`, up to
+  512 000 characters); on older DSH (< 0.3.0) it goes via `argv` and is capped at **28 000
+  characters** (Windows command-line ceiling).
 - **cwd** — working directory, default `DEEPSEEK_BRIDGE_CWD` or the server's own. This matters more
-  than it looks: `dsh-agent-instructions` loads `AGENTS.md` / `CLAUDE.md` / `RULES.md` by walking
-  from the project root down to `cwd`, so a directory outside your project means an agent answering
-  without your project's conventions.
+  than it looks: `dsh-agent-instructions` loads `AGENTS.md` / `CLAUDE.md` by walking from the
+  project root down to `cwd` (plus `~/.dsh/AGENTS.md` on DSH ≥ 0.3.0), so a directory outside your
+  project means an agent answering without your project's conventions.
+- **read_only** — default **`true`**. On DSH ≥ 0.3.0, passes `--permission-mode read-only
+  --approval-policy never`, enforcing DSH's read-only sandbox so file writes and edits are denied.
+  Set `read_only: false` only when you explicitly want DSH to write files inside `cwd`.
 - **timeout_sec** — default 600. On timeout the call **fails**; a truncated answer is never returned
   as if it were complete.
-- **include_reasoning** — append DSH's stderr reasoning to the answer. Off by default.
+- **include_reasoning** — append DSH's reasoning to the answer. Off by default.
 
 One shot per call. The headless profile has no `--resume`, so there is no session to continue;
 multi-turn work belongs to DSH's `tui` profile and is deliberately out of scope here.
@@ -240,9 +241,9 @@ v2.3 — plugin hooks now receive a frozen context object
 v3.0 — Node 18 dropped
 
 ---
-Took 11.2s in C:\path\to\your\project.
-DSH produced 2143 chars of reasoning on stderr. Tool calls are NOT reported by the headless
-profile — if the answer states a fact about this codebase, confirm it was read rather than recalled.
+Took 5.8s in C:\path\to\your\project [mode: read-only, session: session-...].
+Tools: 2 call(s) across 2 step(s) (max 2 parallel/step, 0 error(s)): read(architecture.md:1+2000), read(CHANGELOG.md:1+2000).
+Tokens: in=17730 (+17152 cache_read), out=284.
 ```
 
 Both files were opened by DSH. Neither one's text ever entered the calling agent's context — that
@@ -266,9 +267,10 @@ comparison decides the file was imported rather than run, and `main()` is never 
 compares resolved real paths (case-insensitively on Windows) precisely to avoid that, so if you see
 it after editing that part — that is where to look.
 
-**`Prompt is N chars, over the 28000 limit`**
-The headless profile takes the task through `argv` and has no `--prompt-file`. Name files by path
-instead of pasting them; that is cheaper for you anyway.
+**`Prompt is N chars, over the 28000 limit` (or `512000` on DSH ≥ 0.3.0)**
+Legacy DSH (< 0.3.0) takes the task through `argv` (28 000 chars); DSH ≥ 0.3.0 reads `stdin` (`-`,
+capped at 512 000 chars as a safety guard). Either way, name files by path instead of pasting them;
+that is cheaper for you anyway.
 
 ## Environment variables
 
@@ -277,7 +279,8 @@ instead of pasting them; that is cheaper for you anyway.
 | `DEEPSEEK_API_KEY` | — | **Required.** Passed to the DSH child process. |
 | `DEEPSEEK_BRIDGE_CWD` | `process.cwd()` | Default working directory for delegated tasks. |
 | `DSH_BIN` | — | Absolute path to DSH's `lib/bin.js`. Wins over any auto-detection. |
-| `DSH_HOME` | `~/.dsh` | Where DSH Desktop keeps its CLI profiles. |
+| `DSH_NODE_BIN` | — | Standalone `node` binary used to spawn DSH (auto-resolved when the MCP host itself runs under Electron `ELECTRON_RUN_AS_NODE=1`). |
+| `DSH_HOME` | `~/.dsh` | Where DSH keeps its CLI profiles. |
 | `DEEPSEEK_BRIDGE_LOG` | off | Set to `1` to enable the call log. |
 | `DEEPSEEK_BRIDGE_LOG_DIR` | `logs/` next to `index.mjs` | Where the log is written. Not relative to the working directory. |
 
@@ -291,11 +294,12 @@ With `DEEPSEEK_BRIDGE_LOG=1` the server appends one JSON line per call to
 8 000 characters. That is genuinely useful for debugging and genuinely unwanted by default, since
 those fields may hold whatever you were working on. It stays off unless you ask for it.
 
-## What this bridge will not tell you
+## Tool-call telemetry (DSH ≥ 0.3.0 vs legacy)
 
-The headless profile does not report which tools DSH called, so — unlike a bridge that can list
-them — this one cannot show you what the answer was based on. The footer says so on every reply.
-Treat a factual claim about your codebase as verified only if the task made DSH read the file.
+On DSH ≥ 0.3.0 the bridge auto-enables `--json` event streaming and reports exact tool calls,
+per-step parallelism, tool errors, session ID, and token usage in the reply footer (while keeping
+pure `thinking` blocks separate from any subprocess noise on `stderr`). On legacy DSH (< 0.3.0),
+the headless profile does not report tool calls, and the footer states so plainly.
 
 ## Behaviour worth knowing
 
